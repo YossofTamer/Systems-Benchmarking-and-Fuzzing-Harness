@@ -94,8 +94,8 @@ class HarnessApp:
         # Tab 2: Fuzz
         t2 = ttk.Frame(tabs, style="Card.TFrame", padding=12)
         tabs.add(t2, text="  Fuzzer  ")
-        self.f_iters = tk.StringVar(value="100")
-        self.f_seed = tk.StringVar(value="aaaaFUZ_")
+        self.f_iters = tk.StringVar(value="250")
+        self.f_seed = tk.StringVar(value="FUZ[")
         self.f_timeout = tk.StringVar(value="200")
         ttk.Label(t2, text="Iterations:", style="Card.TLabel").pack(side="left")
         tk.Entry(t2, textvariable=self.f_iters, width=7, bg=BG, fg=TEXT, insertbackground=TEXT, relief="flat").pack(side="left", padx=(6, 12), ipady=3)

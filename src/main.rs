@@ -206,7 +206,7 @@ fn cmd_fuzz(target: &str, iters: usize, seed_str: &str, timeout_ms: u64) -> Resu
 
     for i in 0..iters {
         let mut candidate = seed_str.as_bytes().to_vec();
-        let steps = (next_rand(&mut rng) % 3) + 1;
+        let steps = (next_rand(&mut rng) % 2) + 1;
         for _ in 0..steps {
             mutate(&mut candidate, &mut rng);
         }
@@ -270,8 +270,8 @@ fn main() {
             cmd_bench(target, iters, input)
         }
         "fuzz" => {
-            let iters = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(100);
-            let seed = args.get(4).map(|s| s.as_str()).unwrap_or("aaaaFUZ_");
+            let iters = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(250);
+            let seed = args.get(4).map(|s| s.as_str()).unwrap_or("FUZ[");
             let timeout = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(200);
             cmd_fuzz(target, iters, seed, timeout)
         }
