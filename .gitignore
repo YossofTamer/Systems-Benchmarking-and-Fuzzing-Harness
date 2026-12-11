@@ -2,4 +2,7 @@
 /crashes/
 /hangs/
 /reports/
+/__pycache__/
+report.json
 *.pdb
+*.pyc

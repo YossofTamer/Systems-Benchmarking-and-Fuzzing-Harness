@@ -235,6 +235,12 @@ fn cmd_fuzz(target: &str, iters: usize, seed_str: &str, timeout_ms: u64) -> Resu
     println!("Iterations : {}", iters);
     println!("Crashes    : {}", crashes);
     println!("Timeouts   : {}", hangs);
+
+    let json = format!(
+        "{{\"mode\":\"fuzz\",\"iterations\":{},\"crashes\":{},\"timeouts\":{}}}\n",
+        iters, crashes, hangs
+    );
+    let _ = fs::write("report.json", json);
     Ok(())
 }
 
@@ -247,6 +253,12 @@ fn cmd_san(target: &str, input: &[u8], timeout_ms: u64) -> Result<(), String> {
     println!("Detail     : {}", res.detail);
     println!("Exit Code  : {:?}", res.exit_code);
     println!("Time       : {} us", res.time_us);
+
+    let json = format!(
+        "{{\"mode\":\"san\",\"status\":\"{}\",\"detail\":\"{}\",\"time_us\":{}}}\n",
+        res.status, res.detail, res.time_us
+    );
+    let _ = fs::write("report.json", json);
     Ok(())
 }
 
@@ -321,5 +333,18 @@ mod tests {
         mutate(&mut a, &mut r1);
         mutate(&mut b, &mut r2);
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn test_run_once_ok_crash_and_timeout() {
+        let demo = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("debug")
+            .join("demo_target.exe");
+        let target = demo.to_str().unwrap();
+
+        assert_eq!(run_once(target, b"B123", 1000).unwrap().status, "OK");
+        assert_eq!(run_once(target, b"FUZZ", 1000).unwrap().status, "CRASH");
+        assert_eq!(run_once(target, b"HANG", 100).unwrap().status, "TIMEOUT");
     }
 }
