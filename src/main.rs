@@ -5,18 +5,20 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// Result of running a target program once.
+/// Holds the result of running the target program one time.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RunResult {
-    status: String, // "OK", "TIMEOUT", "CRASH", or "ERROR"
-    detail: String, // e.g., "AddressSanitizer", "Access Violation", "Rust Panic"
-    exit_code: Option<i32>,
-    time_us: u128,
+    status: String,         // "OK", "TIMEOUT", "CRASH", or "ERROR"
+    detail: String,         // Short reason (e.g. "Rust Panic", "Access Violation")
+    exit_code: Option<i32>, // Exit number from Windows (None if killed)
+    time_us: u128,          // How many microseconds it took
 }
 
-/// Run `target` once with `input` on stdin and kill it if it exceeds `timeout_ms`.
+/// Starts `target` once, sends `input` to it, and kills it if it takes longer than `timeout_ms`.
 fn run_once(target: &str, input: &[u8], timeout_ms: u64) -> Result<RunResult, String> {
-    let start = Instant::now();
+    let start = Instant::now(); // Start the stopwatch
+
+    // Launch the target .exe with stdin/stdout/stderr pipes connected to us
     let mut child = Command::new(target)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -24,29 +26,31 @@ fn run_once(target: &str, input: &[u8], timeout_ms: u64) -> Result<RunResult, St
         .spawn()
         .map_err(|e| format!("Cannot start '{}': {}", target, e))?;
 
+    // Send our input bytes into the target's stdin, then close stdin
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(input);
     }
 
+    // Keep checking if the target finished; if it exceeds timeout_ms, kill it
     let timeout = Duration::from_millis(timeout_ms);
     let mut timed_out = false;
     let exit_status = loop {
         match child.try_wait() {
-            Ok(Some(st)) => break Some(st),
+            Ok(Some(st)) => break Some(st), // Finished normally or crashed
             Ok(None) => {
                 if start.elapsed() >= timeout {
                     timed_out = true;
-                    let _ = child.kill();
+                    let _ = child.kill(); // Force-stop the hung program
                     let _ = child.wait();
                     break None;
                 }
-                thread::sleep(Duration::from_millis(1));
+                thread::sleep(Duration::from_millis(1)); // Wait 1ms before checking again
             }
             Err(e) => return Err(format!("Wait error: {}", e)),
         }
     };
 
-    let time_us = start.elapsed().as_micros();
+    let time_us = start.elapsed().as_micros(); // Stop the stopwatch
     if timed_out {
         return Ok(RunResult {
             status: "TIMEOUT".into(),
@@ -56,6 +60,7 @@ fn run_once(target: &str, input: &[u8], timeout_ms: u64) -> Result<RunResult, St
         });
     }
 
+    // Read any error messages printed by the target and classify the result
     let output = child.wait_with_output().map_err(|e| e.to_string())?;
     let code = exit_status.and_then(|s| s.code());
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -69,8 +74,9 @@ fn run_once(target: &str, input: &[u8], timeout_ms: u64) -> Result<RunResult, St
     })
 }
 
-/// Classify exit codes (Windows crash codes + sanitizer stderr messages).
+/// Looks at the exit code and stderr text to decide if the run succeeded or crashed.
 fn classify_outcome(code: Option<i32>, stderr: &str) -> (String, String) {
+    // First check stderr for sanitizer or panic error messages
     if stderr.contains("ERROR: AddressSanitizer") {
         return ("CRASH".into(), "AddressSanitizer memory error".into());
     }
@@ -80,6 +86,7 @@ fn classify_outcome(code: Option<i32>, stderr: &str) -> (String, String) {
     if stderr.contains("panicked at") {
         return ("CRASH".into(), "Rust Panic".into());
     }
+    // Otherwise check the Windows exit code (0 = OK, 0xC000... = Windows crash)
     match code {
         Some(0) => ("OK".into(), "Clean exit".into()),
         Some(c) if c as u32 == 0xC000_0005 => ("CRASH".into(), "Access Violation (0xC0000005)".into()),
