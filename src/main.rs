@@ -5,20 +5,19 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// Holds the result of running the target program one time.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Result of running a target program once.
+#[derive(Debug, PartialEq, Eq)]
 struct RunResult {
     status: String,         // "OK", "TIMEOUT", "CRASH", or "ERROR"
-    detail: String,         // Short reason (e.g. "Rust Panic", "Access Violation")
-    exit_code: Option<i32>, // Exit number from Windows (None if killed)
-    time_us: u128,          // How many microseconds it took
+    detail: String,         // Why it stopped
+    exit_code: Option<i32>, // Exit number from Windows
+    time_us: u128,          // Execution time in microseconds
 }
 
-/// Starts `target` once, sends `input` to it, and kills it if it takes longer than `timeout_ms`.
+/// Runs `target` once with `input` on stdin. Kills it if it exceeds `timeout_ms`.
 fn run_once(target: &str, input: &[u8], timeout_ms: u64) -> Result<RunResult, String> {
-    let start = Instant::now(); // Start the stopwatch
+    let start = Instant::now();
 
-    // Launch the target .exe with stdin/stdout/stderr pipes connected to us
     let mut child = Command::new(target)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -26,32 +25,28 @@ fn run_once(target: &str, input: &[u8], timeout_ms: u64) -> Result<RunResult, St
         .spawn()
         .map_err(|e| format!("Cannot start '{}': {}", target, e))?;
 
-    // Send our input bytes into the target's stdin, then close stdin
+    // Write input to the program's stdin
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(input);
     }
 
-    // Keep checking if the target finished; if it exceeds timeout_ms, kill it
+    // Wait until the program finishes or times out
     let timeout = Duration::from_millis(timeout_ms);
-    let mut timed_out = false;
-    let exit_status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break Some(st), // Finished normally or crashed
-            Ok(None) => {
-                if start.elapsed() >= timeout {
-                    timed_out = true;
-                    let _ = child.kill(); // Force-stop the hung program
-                    let _ = child.wait();
-                    break None;
-                }
-                thread::sleep(Duration::from_millis(1)); // Wait 1ms before checking again
-            }
-            Err(e) => return Err(format!("Wait error: {}", e)),
+    let mut exit_status = None;
+    while start.elapsed() < timeout {
+        if let Some(st) = child.try_wait().map_err(|e| e.to_string())? {
+            exit_status = Some(st);
+            break;
         }
-    };
+        thread::sleep(Duration::from_millis(1));
+    }
 
-    let time_us = start.elapsed().as_micros(); // Stop the stopwatch
-    if timed_out {
+    let time_us = start.elapsed().as_micros();
+
+    // If it didn't finish in time, kill it
+    if exit_status.is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
         return Ok(RunResult {
             status: "TIMEOUT".into(),
             detail: format!("Killed after {} ms", timeout_ms),
@@ -60,23 +55,17 @@ fn run_once(target: &str, input: &[u8], timeout_ms: u64) -> Result<RunResult, St
         });
     }
 
-    // Read any error messages printed by the target and classify the result
+    // Read stderr and classify the exit code
     let output = child.wait_with_output().map_err(|e| e.to_string())?;
     let code = exit_status.and_then(|s| s.code());
     let stderr = String::from_utf8_lossy(&output.stderr);
     let (status, detail) = classify_outcome(code, &stderr);
 
-    Ok(RunResult {
-        status,
-        detail,
-        exit_code: code,
-        time_us,
-    })
+    Ok(RunResult { status, detail, exit_code: code, time_us })
 }
 
-/// Looks at the exit code and stderr text to decide if the run succeeded or crashed.
+/// Decides if the run was OK, a Crash, or an Error.
 fn classify_outcome(code: Option<i32>, stderr: &str) -> (String, String) {
-    // First check stderr for sanitizer or panic error messages
     if stderr.contains("ERROR: AddressSanitizer") {
         return ("CRASH".into(), "AddressSanitizer memory error".into());
     }
@@ -86,7 +75,6 @@ fn classify_outcome(code: Option<i32>, stderr: &str) -> (String, String) {
     if stderr.contains("panicked at") {
         return ("CRASH".into(), "Rust Panic".into());
     }
-    // Otherwise check the Windows exit code (0 = OK, 0xC000... = Windows crash)
     match code {
         Some(0) => ("OK".into(), "Clean exit".into()),
         Some(c) if c as u32 == 0xC000_0005 => ("CRASH".into(), "Access Violation (0xC0000005)".into()),
@@ -97,7 +85,7 @@ fn classify_outcome(code: Option<i32>, stderr: &str) -> (String, String) {
     }
 }
 
-/// Count Tukey IQR outliers: values outside [Q1 - 1.5*IQR, Q3 + 1.5*IQR].
+/// Counts outliers using Tukey's IQR rule: outside [Q1 - 1.5*IQR, Q3 + 1.5*IQR].
 fn count_iqr_outliers(sorted: &[f64]) -> usize {
     if sorted.len() < 4 {
         return 0;
@@ -105,19 +93,17 @@ fn count_iqr_outliers(sorted: &[f64]) -> usize {
     let q1 = sorted[sorted.len() / 4];
     let q3 = sorted[(sorted.len() * 3) / 4];
     let iqr = q3 - q1;
-    let low = q1 - 1.5 * iqr;
-    let high = q3 + 1.5 * iqr;
-    sorted.iter().filter(|&&x| x < low || x > high).count()
+    sorted.iter().filter(|&&x| x < q1 - 1.5 * iqr || x > q3 + 1.5 * iqr).count()
 }
 
-/// Benchmark mode: warmup + N runs -> min, mean, median, max, outliers, and report.json.
+/// Benchmark mode: warmup + N timed runs -> stats + report.json.
 fn cmd_bench(target: &str, iters: usize, input: &[u8]) -> Result<(), String> {
     for _ in 0..2 {
-        let _ = run_once(target, input, 2000)?;
+        let _ = run_once(target, input, 2000)?; // Warmup
     }
+
     let mut times = Vec::with_capacity(iters);
     let mut failures = 0;
-
     for _ in 0..iters {
         let res = run_once(target, input, 2000)?;
         if res.status != "OK" {
@@ -150,7 +136,7 @@ fn cmd_bench(target: &str, iters: usize, input: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// Simple deterministic PRNG (xorshift64).
+/// Simple random number generator (xorshift64).
 fn next_rand(state: &mut u64) -> u64 {
     *state ^= *state << 13;
     *state ^= *state >> 7;
@@ -158,53 +144,41 @@ fn next_rand(state: &mut u64) -> u64 {
     *state
 }
 
-/// Mutate a byte vector in one of 4 simple ways.
+/// Randomly changes 1 byte/bit in `buf` (bit flip, replace, insert, or delete).
 fn mutate(buf: &mut Vec<u8>, rng: &mut u64) {
     if buf.is_empty() {
         buf.push((next_rand(rng) & 0xFF) as u8);
         return;
     }
+    let idx = (next_rand(rng) as usize) % buf.len();
     match next_rand(rng) % 4 {
-        0 => {
-            let i = (next_rand(rng) as usize) % buf.len();
-            buf[i] ^= 1 << (next_rand(rng) % 8); // Bit flip
+        0 => buf[idx] ^= 1 << (next_rand(rng) % 8),
+        1 => buf[idx] = (next_rand(rng) & 0xFF) as u8,
+        2 => buf.insert(idx, (next_rand(rng) & 0xFF) as u8),
+        _ if buf.len() > 1 => {
+            buf.remove(idx);
         }
-        1 => {
-            let i = (next_rand(rng) as usize) % buf.len();
-            buf[i] = (next_rand(rng) & 0xFF) as u8; // Random byte
-        }
-        2 => {
-            let i = (next_rand(rng) as usize) % (buf.len() + 1);
-            buf.insert(i, (next_rand(rng) & 0xFF) as u8); // Insert byte
-        }
-        _ => {
-            if buf.len() > 1 {
-                let i = (next_rand(rng) as usize) % buf.len();
-                buf.remove(i); // Delete byte
-            }
-        }
+        _ => buf[idx] ^= 0xFF,
     }
 }
 
-/// Greedy input minimizer: removes bytes one by one while the target still crashes.
+/// Removes bytes one by one while the input still crashes.
 fn minimize_crash(target: &str, input: &[u8], timeout_ms: u64) -> Vec<u8> {
     let mut best = input.to_vec();
     let mut i = 0;
     while i < best.len() && best.len() > 1 {
         let mut shorter = best.clone();
         shorter.remove(i);
-        if let Ok(res) = run_once(target, &shorter, timeout_ms) {
-            if res.status == "CRASH" {
-                best = shorter;
-                continue;
-            }
+        if run_once(target, &shorter, timeout_ms).map(|r| r.status == "CRASH").unwrap_or(false) {
+            best = shorter;
+        } else {
+            i += 1;
         }
-        i += 1;
     }
     best
 }
 
-/// Fuzz mode: mutate seeds, detect crashes/hangs, minimize crashes, save to crashes/.
+/// Fuzz mode: mutates `seed_str` repeatedly to find crashes and timeouts.
 fn cmd_fuzz(target: &str, iters: usize, seed_str: &str, timeout_ms: u64) -> Result<(), String> {
     let _ = fs::create_dir_all("crashes");
     let mut rng: u64 = 0x1234_5678_9ABC_DEF0;
@@ -226,14 +200,7 @@ fn cmd_fuzz(target: &str, iters: usize, seed_str: &str, timeout_ms: u64) -> Resu
             let mini = minimize_crash(target, &candidate, timeout_ms);
             let path = format!("crashes/crash_{}.bin", crashes);
             let _ = fs::write(&path, &mini);
-            println!(
-                "[Iter {}] CRASH ({}) | shrunk {} -> {} bytes -> {}",
-                i + 1,
-                res.detail,
-                candidate.len(),
-                mini.len(),
-                path
-            );
+            println!("[Iter {}] CRASH ({}) | {} -> {} bytes -> {}", i + 1, res.detail, candidate.len(), mini.len(), path);
         }
     }
 
@@ -243,15 +210,12 @@ fn cmd_fuzz(target: &str, iters: usize, seed_str: &str, timeout_ms: u64) -> Resu
     println!("Crashes    : {}", crashes);
     println!("Timeouts   : {}", hangs);
 
-    let json = format!(
-        "{{\"mode\":\"fuzz\",\"iterations\":{},\"crashes\":{},\"timeouts\":{}}}\n",
-        iters, crashes, hangs
-    );
+    let json = format!("{{\"mode\":\"fuzz\",\"iterations\":{},\"crashes\":{},\"timeouts\":{}}}\n", iters, crashes, hangs);
     let _ = fs::write("report.json", json);
     Ok(())
 }
 
-/// Sanitizer / single-run check mode.
+/// Sanitizer mode: runs one input and prints the crash/sanitizer result.
 fn cmd_san(target: &str, input: &[u8], timeout_ms: u64) -> Result<(), String> {
     let res = run_once(target, input, timeout_ms)?;
     println!("=== SANITIZER / CRASH REPORT ===");
@@ -261,10 +225,7 @@ fn cmd_san(target: &str, input: &[u8], timeout_ms: u64) -> Result<(), String> {
     println!("Exit Code  : {:?}", res.exit_code);
     println!("Time       : {} us", res.time_us);
 
-    let json = format!(
-        "{{\"mode\":\"san\",\"status\":\"{}\",\"detail\":\"{}\",\"time_us\":{}}}\n",
-        res.status, res.detail, res.time_us
-    );
+    let json = format!("{{\"mode\":\"san\",\"status\":\"{}\",\"detail\":\"{}\",\"time_us\":{}}}\n", res.status, res.detail, res.time_us);
     let _ = fs::write("report.json", json);
     Ok(())
 }
@@ -272,17 +233,12 @@ fn cmd_san(target: &str, input: &[u8], timeout_ms: u64) -> Result<(), String> {
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 3 {
-        eprintln!("Usage:");
-        eprintln!("  harness bench <target.exe> [iters] [input]");
-        eprintln!("  harness fuzz  <target.exe> [iters] [seed_input] [timeout_ms]");
-        eprintln!("  harness san   <target.exe> [input] [timeout_ms]");
+        eprintln!("Usage: harness <bench|fuzz|san> <target.exe> ...");
         std::process::exit(1);
     }
 
-    let cmd = args[1].as_str();
     let target = &args[2];
-
-    let res = match cmd {
+    let result = match args[1].as_str() {
         "bench" => {
             let iters = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(20);
             let input = args.get(4).map(|s| s.as_bytes()).unwrap_or(b"B12345");
@@ -299,10 +255,10 @@ fn main() {
             let timeout = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(500);
             cmd_san(target, input, timeout)
         }
-        _ => Err(format!("Unknown command: {}", cmd)),
+        other => Err(format!("Unknown command: {}", other)),
     };
 
-    if let Err(e) = res {
+    if let Err(e) = result {
         eprintln!("Error: {}", e);
         std::process::exit(1);
     }
@@ -315,28 +271,19 @@ mod tests {
     #[test]
     fn test_classify_crash_and_sanitizer() {
         assert_eq!(classify_outcome(Some(0), ""), ("OK".into(), "Clean exit".into()));
-        assert_eq!(
-            classify_outcome(Some(1), "ERROR: AddressSanitizer: heap-buffer-overflow"),
-            ("CRASH".into(), "AddressSanitizer memory error".into())
-        );
-        assert_eq!(
-            classify_outcome(Some(0xC000_0005u32 as i32), ""),
-            ("CRASH".into(), "Access Violation (0xC0000005)".into())
-        );
+        assert_eq!(classify_outcome(Some(1), "ERROR: AddressSanitizer: heap-buffer-overflow"), ("CRASH".into(), "AddressSanitizer memory error".into()));
+        assert_eq!(classify_outcome(Some(0xC000_0005u32 as i32), ""), ("CRASH".into(), "Access Violation (0xC0000005)".into()));
     }
 
     #[test]
     fn test_iqr_outliers() {
-        let data = vec![10.0, 11.0, 12.0, 12.0, 13.0, 14.0, 100.0];
-        assert_eq!(count_iqr_outliers(&data), 1);
+        assert_eq!(count_iqr_outliers(&[10.0, 11.0, 12.0, 12.0, 13.0, 14.0, 100.0]), 1);
     }
 
     #[test]
     fn test_mutate_deterministic() {
-        let mut a = b"HELLO".to_vec();
-        let mut b = b"HELLO".to_vec();
-        let mut r1 = 42u64;
-        let mut r2 = 42u64;
+        let (mut a, mut b) = (b"HELLO".to_vec(), b"HELLO".to_vec());
+        let (mut r1, mut r2) = (42u64, 42u64);
         mutate(&mut a, &mut r1);
         mutate(&mut b, &mut r2);
         assert_eq!(a, b);
@@ -344,12 +291,8 @@ mod tests {
 
     #[test]
     fn test_run_once_ok_crash_and_timeout() {
-        let demo = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
-            .join("debug")
-            .join("demo_target.exe");
+        let demo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join("debug").join("demo_target.exe");
         let target = demo.to_str().unwrap();
-
         assert_eq!(run_once(target, b"B123", 1000).unwrap().status, "OK");
         assert_eq!(run_once(target, b"FUZZ", 1000).unwrap().status, "CRASH");
         assert_eq!(run_once(target, b"HANG", 100).unwrap().status, "TIMEOUT");
