@@ -2,6 +2,7 @@ import json
 import os
 import subprocess
 import threading
+import time
 import tkinter as tk
 from tkinter import filedialog, scrolledtext, ttk
 
@@ -9,11 +10,10 @@ HARNESS_EXE = os.path.join("target", "debug", "harness.exe")
 DEMO_EXE = os.path.join("target", "debug", "demo_target.exe")
 
 # Sleek dark dashboard palette
-BG = "#090d16"
-SIDEBAR = "#111827"
+BG = "#070b14"
+SIDEBAR = "#0f172a"
 CARD = "#162033"
-INPUT_BG = "#0f172a"
-BORDER = "#1f2937"
+INPUT_BG = "#0b1120"
 ACCENT = "#38bdf8"
 BTN_PRIMARY = "#0284c7"
 BTN_PURPLE = "#7c3aed"
@@ -28,7 +28,7 @@ class HarnessDashboard:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self.root.title("Systems Benchmarking & Fuzzing Harness — Studio")
-        self.root.geometry("1120x780")
+        self.root.geometry("1180x820")
         self.root.configure(bg=BG)
 
         self._setup_styles()
@@ -50,14 +50,17 @@ class HarnessDashboard:
         style.configure("TNotebook", background=BG, borderwidth=0)
         style.configure("TNotebook.Tab", background=CARD, foreground=TEXT, padding=(14, 7), font=("Segoe UI", 10, "bold"))
         style.map("TNotebook.Tab", background=[("selected", BTN_PRIMARY)])
+        style.configure("Treeview", background="#020617", foreground=TEXT, fieldbackground="#020617", rowheight=24, font=("Consolas", 9))
+        style.configure("Treeview.Heading", background=CARD, foreground=ACCENT, font=("Segoe UI", 9, "bold"))
+        style.configure("Horizontal.TProgressbar", troughcolor=CARD, background=ACCENT, thickness=6)
 
     def _build_layout(self) -> None:
         # Left Sidebar
-        side = ttk.Frame(self.root, style="Side.TFrame", width=230, padding=16)
+        side = ttk.Frame(self.root, style="Side.TFrame", width=235, padding=16)
         side.pack(side="left", fill="y")
         side.pack_propagate(False)
 
-        ttk.Label(side, text="HARNESS", style="Side.TLabel", font=("Segoe UI", 15, "bold")).pack(anchor="w")
+        ttk.Label(side, text="HARNESS STUDIO", style="Side.TLabel", font=("Segoe UI", 15, "bold")).pack(anchor="w")
         ttk.Label(side, text="Rust Core + Win32 Testing", style="SideMuted.TLabel").pack(anchor="w", pady=(0, 18))
 
         ttk.Label(side, text="QUICK ACTIONS", style="SideMuted.TLabel").pack(anchor="w", pady=(0, 6))
@@ -68,11 +71,13 @@ class HarnessDashboard:
         self._side_btn(side, "Run cargo test", self.run_tests, "#0f766e")
 
         ttk.Separator(side, orient="horizontal").pack(fill="x", pady=16)
-        ttk.Label(side, text="ARTIFACTS", style="SideMuted.TLabel").pack(anchor="w", pady=(0, 6))
+        ttk.Label(side, text="ARTIFACTS & LOGS", style="SideMuted.TLabel").pack(anchor="w", pady=(0, 6))
         self._side_btn(side, "Inspect report.json", self.show_report_json, CARD)
         self._side_btn(side, "Inspect crashes/", self.show_crashes, CARD)
         self._side_btn(side, "Clear Console", self.clear_log, CARD)
 
+        self.progress = ttk.Progressbar(side, mode="indeterminate", style="Horizontal.TProgressbar")
+        self.progress.pack(side="bottom", fill="x", pady=(6, 0))
         self.status_var = tk.StringVar(value="Ready")
         ttk.Label(side, textvariable=self.status_var, style="SideMuted.TLabel").pack(side="bottom", anchor="w")
 
@@ -84,7 +89,7 @@ class HarnessDashboard:
         self._build_metric_cards(main)
         self._build_tabs(main)
         self._build_charts(main)
-        self._build_console(main)
+        self._build_output_tabs(main)
 
     def _side_btn(self, parent: ttk.Frame, text: str, cmd, bg: str) -> None:
         tk.Button(
@@ -129,7 +134,6 @@ class HarnessDashboard:
         tabs = ttk.Notebook(parent)
         tabs.pack(fill="x", pady=(0, 10))
 
-        # Tab 1: Benchmark
         t1 = ttk.Frame(tabs, style="Card.TFrame", padding=12)
         tabs.add(t1, text="  Benchmark Config  ")
         self.b_iters = tk.StringVar(value="20")
@@ -138,7 +142,6 @@ class HarnessDashboard:
         self._labeled_entry(t1, "Stdin:", self.b_input, 18)
         tk.Button(t1, text="Run Benchmark", command=self.run_bench, bg=BTN_PRIMARY, fg=TEXT, font=("Segoe UI", 9, "bold"), relief="flat", padx=14, pady=4).pack(side="left")
 
-        # Tab 2: Fuzzer
         t2 = ttk.Frame(tabs, style="Card.TFrame", padding=12)
         tabs.add(t2, text="  Fuzzer Config  ")
         self.f_iters = tk.StringVar(value="250")
@@ -149,7 +152,6 @@ class HarnessDashboard:
         self._labeled_entry(t2, "Timeout (ms):", self.f_timeout, 7)
         tk.Button(t2, text="Start Fuzzing", command=self.run_fuzz, bg=BTN_PRIMARY, fg=TEXT, font=("Segoe UI", 9, "bold"), relief="flat", padx=14, pady=4).pack(side="left")
 
-        # Tab 3: Sanitizer & Crash Check
         t3 = ttk.Frame(tabs, style="Card.TFrame", padding=12)
         tabs.add(t3, text="  Sanitizer & Crash Check  ")
         self.s_input = tk.StringVar(value="FUZZ")
@@ -168,23 +170,37 @@ class HarnessDashboard:
         row = ttk.Frame(parent)
         row.pack(fill="x", pady=(0, 10))
 
-        # Left Chart: Latency Bars
         c1 = ttk.Frame(row, style="Card.TFrame", padding=10)
         c1.pack(side="left", fill="both", expand=True, padx=(0, 6))
         ttk.Label(c1, text="Benchmark Latency Distribution", style="CardMuted.TLabel").pack(anchor="w")
         self.lat_chart = tk.Canvas(c1, height=92, bg="#020617", highlightthickness=0)
         self.lat_chart.pack(fill="x", pady=(4, 0))
 
-        # Right Chart: Fuzzing Breakdown
         c2 = ttk.Frame(row, style="Card.TFrame", padding=10)
         c2.pack(side="left", fill="both", expand=True, padx=(6, 0))
         ttk.Label(c2, text="Fuzzing Campaign Breakdown", style="CardMuted.TLabel").pack(anchor="w")
         self.fuzz_chart = tk.Canvas(c2, height=92, bg="#020617", highlightthickness=0)
         self.fuzz_chart.pack(fill="x", pady=(4, 0))
 
-    def _build_console(self, parent: ttk.Frame) -> None:
-        self.log = scrolledtext.ScrolledText(parent, bg="#020617", fg="#e2e8f0", font=("Consolas", 10), relief="flat", state="disabled")
+    def _build_output_tabs(self, parent: ttk.Frame) -> None:
+        out_tabs = ttk.Notebook(parent)
+        out_tabs.pack(fill="both", expand=True)
+
+        # Tab A: Live Console
+        f_log = ttk.Frame(out_tabs)
+        out_tabs.add(f_log, text="  Live Console  ")
+        self.log = scrolledtext.ScrolledText(f_log, bg="#020617", fg="#e2e8f0", font=("Consolas", 10), relief="flat", state="disabled")
         self.log.pack(fill="both", expand=True)
+
+        # Tab B: Run History Table
+        f_hist = ttk.Frame(out_tabs)
+        out_tabs.add(f_hist, text="  Execution History  ")
+        cols = ("time", "mode", "target", "summary")
+        self.history = ttk.Treeview(f_hist, columns=cols, show="headings")
+        for col, title, w in [("time", "Time", 90), ("mode", "Command", 110), ("target", "Target", 220), ("summary", "Summary", 420)]:
+            self.history.heading(col, text=title)
+            self.history.column(col, width=w)
+        self.history.pack(fill="both", expand=True)
 
     def draw_latency_chart(self, mn: float, med: float, mean: float, mx: float) -> None:
         self.lat_chart.delete("all")
@@ -227,29 +243,36 @@ class HarnessDashboard:
 
     def _run_async(self, cmds: list[list[str]]) -> None:
         self.status_var.set("Running...")
+        self.progress.start(12)
 
         def worker() -> None:
             for cmd in cmds:
                 self.root.after(0, lambda c=cmd: self.write_log(f"\n$ {' '.join(c)}\n"))
                 proc = subprocess.run(cmd, capture_output=True, text=True)
                 out = proc.stdout + proc.stderr
-                self.root.after(0, lambda o=out, code=proc.returncode: self._on_done(o, code))
+                self.root.after(0, lambda c=cmd, o=out, code=proc.returncode: self._on_done(c, o, code))
+            self.root.after(0, self.progress.stop)
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _on_done(self, out: str, code: int) -> None:
+    def _on_done(self, cmd: list[str], out: str, code: int) -> None:
         self.write_log(out + "\n")
         self.status_var.set(f"Done (exit {code})")
-        self._update_metrics(out)
+        summary = self._update_metrics(out)
+        mode = cmd[1] if len(cmd) > 1 else cmd[0]
+        tgt = os.path.basename(cmd[2]) if len(cmd) > 2 else "-"
+        self.history.insert("", 0, values=(time.strftime("%H:%M:%S"), mode, tgt, summary))
 
-    def _update_metrics(self, out: str) -> None:
+    def _update_metrics(self, out: str) -> str:
         mn = med = mean = mx = None
         f_iters = f_crashes = f_timeouts = None
+        summary = "Completed"
         for line in out.splitlines():
             if line.startswith("Mean       :"):
                 val = line.split(":", 1)[1].strip()
                 self.card_vars["mean"].set(val)
                 mean = float(val.split()[0])
+                summary = f"Mean {val}"
             elif line.startswith("Median     :"):
                 val = line.split(":", 1)[1].strip()
                 self.card_vars["median"].set(val)
@@ -265,17 +288,22 @@ class HarnessDashboard:
             elif line.startswith("Crashes    :"):
                 f_crashes = int(line.split(":", 1)[1].strip())
                 self.card_vars["crashes"].set(str(f_crashes))
+                summary = f"Crashes: {f_crashes}"
             elif line.startswith("Timeouts   :"):
                 f_timeouts = int(line.split(":", 1)[1].strip())
             elif line.startswith("Status     :"):
                 st = line.split(":", 1)[1].strip()
                 self.card_vars["status"].set(st)
                 self.card_labels["status"].configure(foreground=GREEN if st == "OK" else (AMBER if st == "TIMEOUT" else RED))
+                summary = f"Status: {st}"
+            elif "test result:" in line:
+                summary = line.strip()
 
         if None not in (mn, med, mean, mx):
             self.draw_latency_chart(mn, med, mean, mx)
         if None not in (f_iters, f_crashes, f_timeouts):
             self.draw_fuzz_chart(f_iters, f_crashes, f_timeouts)
+        return summary
 
     def run_bench(self) -> None:
         self._run_async([[HARNESS_EXE, "bench", self.target_var.get(), self.b_iters.get(), self.b_input.get()]])

@@ -5,16 +5,15 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// Result of running a target program once.
-#[derive(Debug, PartialEq, Eq)]
+// Holds the result of running a target program one time.
 struct RunResult {
-    status: String,         // "OK", "TIMEOUT", "CRASH", or "ERROR"
-    detail: String,         // Why it stopped
-    exit_code: Option<i32>, // Exit number from Windows
-    time_us: u128,          // Execution time in microseconds
+    status: String,    // "OK", "TIMEOUT", "CRASH", or "ERROR"
+    detail: String,    // Short explanation of what happened
+    exit_code: i32,    // Exit number (-1 if killed)
+    time_us: u128,     // Time taken in microseconds
 }
 
-/// Runs `target` once with `input` on stdin. Kills it if it exceeds `timeout_ms`.
+// Runs `target` once, sends `input` to stdin, and kills it if it passes `timeout_ms`.
 fn run_once(target: &str, input: &[u8], timeout_ms: u64) -> Result<RunResult, String> {
     let start = Instant::now();
 
@@ -25,17 +24,17 @@ fn run_once(target: &str, input: &[u8], timeout_ms: u64) -> Result<RunResult, St
         .spawn()
         .map_err(|e| format!("Cannot start '{}': {}", target, e))?;
 
-    // Write input to the program's stdin
+    // Send input bytes to the target program
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(input);
     }
 
-    // Wait until the program finishes or times out
+    // Wait for the program to finish, or kill it on timeout
     let timeout = Duration::from_millis(timeout_ms);
-    let mut exit_status = None;
+    let mut finished = false;
     while start.elapsed() < timeout {
-        if let Some(st) = child.try_wait().map_err(|e| e.to_string())? {
-            exit_status = Some(st);
+        if child.try_wait().map_err(|e| e.to_string())?.is_some() {
+            finished = true;
             break;
         }
         thread::sleep(Duration::from_millis(1));
@@ -43,49 +42,55 @@ fn run_once(target: &str, input: &[u8], timeout_ms: u64) -> Result<RunResult, St
 
     let time_us = start.elapsed().as_micros();
 
-    // If it didn't finish in time, kill it
-    if exit_status.is_none() {
+    if !finished {
         let _ = child.kill();
         let _ = child.wait();
         return Ok(RunResult {
-            status: "TIMEOUT".into(),
+            status: "TIMEOUT".to_string(),
             detail: format!("Killed after {} ms", timeout_ms),
-            exit_code: None,
+            exit_code: -1,
             time_us,
         });
     }
 
-    // Read stderr and classify the exit code
     let output = child.wait_with_output().map_err(|e| e.to_string())?;
-    let code = exit_status.and_then(|s| s.code());
+    let code = output.status.code().unwrap_or(-1);
     let stderr = String::from_utf8_lossy(&output.stderr);
     let (status, detail) = classify_outcome(code, &stderr);
 
     Ok(RunResult { status, detail, exit_code: code, time_us })
 }
 
-/// Decides if the run was OK, a Crash, or an Error.
-fn classify_outcome(code: Option<i32>, stderr: &str) -> (String, String) {
+// Decides if a run was OK, a Crash, or an Error using exit code and stderr.
+fn classify_outcome(code: i32, stderr: &str) -> (String, String) {
     if stderr.contains("ERROR: AddressSanitizer") {
-        return ("CRASH".into(), "AddressSanitizer memory error".into());
+        return ("CRASH".to_string(), "AddressSanitizer memory error".to_string());
     }
     if stderr.contains("runtime error:") {
-        return ("CRASH".into(), "UndefinedBehaviorSanitizer error".into());
+        return ("CRASH".to_string(), "UndefinedBehaviorSanitizer error".to_string());
     }
     if stderr.contains("panicked at") {
-        return ("CRASH".into(), "Rust Panic".into());
+        return ("CRASH".to_string(), "Rust Panic".to_string());
     }
-    match code {
-        Some(0) => ("OK".into(), "Clean exit".into()),
-        Some(c) if c as u32 == 0xC000_0005 => ("CRASH".into(), "Access Violation (0xC0000005)".into()),
-        Some(c) if c as u32 == 0xC000_0094 => ("CRASH".into(), "Divide by Zero (0xC0000094)".into()),
-        Some(c) if c as u32 == 0xC000_00FD => ("CRASH".into(), "Stack Overflow (0xC00000FD)".into()),
-        Some(c) => ("ERROR".into(), format!("Non-zero exit ({})", c)),
-        None => ("CRASH".into(), "Terminated by signal".into()),
+    if code == 0 {
+        return ("OK".to_string(), "Clean exit".to_string());
     }
+
+    let ucode = code as u32;
+    if ucode == 0xC000_0005 {
+        return ("CRASH".to_string(), "Access Violation (0xC0000005)".to_string());
+    }
+    if ucode == 0xC000_0094 {
+        return ("CRASH".to_string(), "Divide by Zero (0xC0000094)".to_string());
+    }
+    if ucode == 0xC000_00FD {
+        return ("CRASH".to_string(), "Stack Overflow (0xC00000FD)".to_string());
+    }
+
+    ("ERROR".to_string(), format!("Non-zero exit ({})", code))
 }
 
-/// Counts outliers using Tukey's IQR rule: outside [Q1 - 1.5*IQR, Q3 + 1.5*IQR].
+// Counts outliers using Tukey's IQR rule: outside [Q1 - 1.5*IQR, Q3 + 1.5*IQR].
 fn count_iqr_outliers(sorted: &[f64]) -> usize {
     if sorted.len() < 4 {
         return 0;
@@ -93,16 +98,25 @@ fn count_iqr_outliers(sorted: &[f64]) -> usize {
     let q1 = sorted[sorted.len() / 4];
     let q3 = sorted[(sorted.len() * 3) / 4];
     let iqr = q3 - q1;
-    sorted.iter().filter(|&&x| x < q1 - 1.5 * iqr || x > q3 + 1.5 * iqr).count()
+    let low = q1 - 1.5 * iqr;
+    let high = q3 + 1.5 * iqr;
+
+    let mut count = 0;
+    for &x in sorted {
+        if x < low || x > high {
+            count += 1;
+        }
+    }
+    count
 }
 
-/// Benchmark mode: warmup + N timed runs -> stats + report.json.
+// Benchmark mode: 2 warmup runs + N timed runs -> stats + report.json.
 fn cmd_bench(target: &str, iters: usize, input: &[u8]) -> Result<(), String> {
     for _ in 0..2 {
-        let _ = run_once(target, input, 2000)?; // Warmup
+        run_once(target, input, 2000)?;
     }
 
-    let mut times = Vec::with_capacity(iters);
+    let mut times = Vec::new();
     let mut failures = 0;
     for _ in 0..iters {
         let res = run_once(target, input, 2000)?;
@@ -116,7 +130,12 @@ fn cmd_bench(target: &str, iters: usize, input: &[u8]) -> Result<(), String> {
     let min = times[0];
     let max = times[times.len() - 1];
     let median = times[times.len() / 2];
-    let mean = times.iter().sum::<f64>() / times.len() as f64;
+
+    let mut sum = 0.0;
+    for &t in &times {
+        sum += t;
+    }
+    let mean = sum / (times.len() as f64);
     let outliers = count_iqr_outliers(&times);
     let ops_sec = if mean > 0.0 { 1_000_000.0 / mean } else { 0.0 };
 
@@ -136,7 +155,7 @@ fn cmd_bench(target: &str, iters: usize, input: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// Simple random number generator (xorshift64).
+// Simple random number generator (xorshift64).
 fn next_rand(state: &mut u64) -> u64 {
     *state ^= *state << 13;
     *state ^= *state >> 7;
@@ -144,41 +163,44 @@ fn next_rand(state: &mut u64) -> u64 {
     *state
 }
 
-/// Randomly changes 1 byte/bit in `buf` (bit flip, replace, insert, or delete).
+// Randomly mutates `buf` (bit flip, replace byte, insert byte, or delete byte).
 fn mutate(buf: &mut Vec<u8>, rng: &mut u64) {
     if buf.is_empty() {
-        buf.push((next_rand(rng) & 0xFF) as u8);
+        buf.push((next_rand(rng) % 256) as u8);
         return;
     }
     let idx = (next_rand(rng) as usize) % buf.len();
-    match next_rand(rng) % 4 {
-        0 => buf[idx] ^= 1 << (next_rand(rng) % 8),
-        1 => buf[idx] = (next_rand(rng) & 0xFF) as u8,
-        2 => buf.insert(idx, (next_rand(rng) & 0xFF) as u8),
-        _ if buf.len() > 1 => {
-            buf.remove(idx);
-        }
-        _ => buf[idx] ^= 0xFF,
+    let choice = next_rand(rng) % 4;
+    if choice == 0 {
+        buf[idx] ^= 1 << (next_rand(rng) % 8);
+    } else if choice == 1 {
+        buf[idx] = (next_rand(rng) % 256) as u8;
+    } else if choice == 2 {
+        buf.insert(idx, (next_rand(rng) % 256) as u8);
+    } else if buf.len() > 1 {
+        buf.remove(idx);
     }
 }
 
-/// Removes bytes one by one while the input still crashes.
+// Removes bytes one by one as long as the smaller input still crashes.
 fn minimize_crash(target: &str, input: &[u8], timeout_ms: u64) -> Vec<u8> {
     let mut best = input.to_vec();
     let mut i = 0;
     while i < best.len() && best.len() > 1 {
         let mut shorter = best.clone();
         shorter.remove(i);
-        if run_once(target, &shorter, timeout_ms).map(|r| r.status == "CRASH").unwrap_or(false) {
-            best = shorter;
-        } else {
-            i += 1;
+        if let Ok(res) = run_once(target, &shorter, timeout_ms) {
+            if res.status == "CRASH" {
+                best = shorter;
+                continue;
+            }
         }
+        i += 1;
     }
     best
 }
 
-/// Fuzz mode: mutates `seed_str` repeatedly to find crashes and timeouts.
+// Fuzz mode: mutates `seed_str` repeatedly to find crashes and timeouts.
 fn cmd_fuzz(target: &str, iters: usize, seed_str: &str, timeout_ms: u64) -> Result<(), String> {
     let _ = fs::create_dir_all("crashes");
     let mut rng: u64 = 0x1234_5678_9ABC_DEF0;
@@ -215,14 +237,14 @@ fn cmd_fuzz(target: &str, iters: usize, seed_str: &str, timeout_ms: u64) -> Resu
     Ok(())
 }
 
-/// Sanitizer mode: runs one input and prints the crash/sanitizer result.
+// Sanitizer mode: runs one input and prints the crash/sanitizer result.
 fn cmd_san(target: &str, input: &[u8], timeout_ms: u64) -> Result<(), String> {
     let res = run_once(target, input, timeout_ms)?;
     println!("=== SANITIZER / CRASH REPORT ===");
     println!("Target     : {}", target);
     println!("Status     : {}", res.status);
     println!("Detail     : {}", res.detail);
-    println!("Exit Code  : {:?}", res.exit_code);
+    println!("Exit Code  : {}", res.exit_code);
     println!("Time       : {} us", res.time_us);
 
     let json = format!("{{\"mode\":\"san\",\"status\":\"{}\",\"detail\":\"{}\",\"time_us\":{}}}\n", res.status, res.detail, res.time_us);
@@ -233,29 +255,28 @@ fn cmd_san(target: &str, input: &[u8], timeout_ms: u64) -> Result<(), String> {
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 3 {
-        eprintln!("Usage: harness <bench|fuzz|san> <target.exe> ...");
+        println!("Usage: harness <bench|fuzz|san> <target.exe> ...");
         std::process::exit(1);
     }
 
+    let cmd = args[1].as_str();
     let target = &args[2];
-    let result = match args[1].as_str() {
-        "bench" => {
-            let iters = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(20);
-            let input = args.get(4).map(|s| s.as_bytes()).unwrap_or(b"B12345");
-            cmd_bench(target, iters, input)
-        }
-        "fuzz" => {
-            let iters = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(250);
-            let seed = args.get(4).map(|s| s.as_str()).unwrap_or("FUZ[");
-            let timeout = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(200);
-            cmd_fuzz(target, iters, seed, timeout)
-        }
-        "san" => {
-            let input = args.get(3).map(|s| s.as_bytes()).unwrap_or(b"FUZZ");
-            let timeout = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(500);
-            cmd_san(target, input, timeout)
-        }
-        other => Err(format!("Unknown command: {}", other)),
+
+    let result = if cmd == "bench" {
+        let iters = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(20);
+        let input = args.get(4).map(|s| s.as_bytes()).unwrap_or(b"B12345");
+        cmd_bench(target, iters, input)
+    } else if cmd == "fuzz" {
+        let iters = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(250);
+        let seed = args.get(4).map(|s| s.as_str()).unwrap_or("FUZ[");
+        let timeout = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(200);
+        cmd_fuzz(target, iters, seed, timeout)
+    } else if cmd == "san" {
+        let input = args.get(3).map(|s| s.as_bytes()).unwrap_or(b"FUZZ");
+        let timeout = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(500);
+        cmd_san(target, input, timeout)
+    } else {
+        Err(format!("Unknown command: {}", cmd))
     };
 
     if let Err(e) = result {
@@ -270,9 +291,15 @@ mod tests {
 
     #[test]
     fn test_classify_crash_and_sanitizer() {
-        assert_eq!(classify_outcome(Some(0), ""), ("OK".into(), "Clean exit".into()));
-        assert_eq!(classify_outcome(Some(1), "ERROR: AddressSanitizer: heap-buffer-overflow"), ("CRASH".into(), "AddressSanitizer memory error".into()));
-        assert_eq!(classify_outcome(Some(0xC000_0005u32 as i32), ""), ("CRASH".into(), "Access Violation (0xC0000005)".into()));
+        assert_eq!(classify_outcome(0, ""), ("OK".to_string(), "Clean exit".to_string()));
+        assert_eq!(
+            classify_outcome(1, "ERROR: AddressSanitizer: heap-buffer-overflow"),
+            ("CRASH".to_string(), "AddressSanitizer memory error".to_string())
+        );
+        assert_eq!(
+            classify_outcome(0xC000_0005u32 as i32, ""),
+            ("CRASH".to_string(), "Access Violation (0xC0000005)".to_string())
+        );
     }
 
     #[test]
