@@ -1,4 +1,6 @@
 mod bench;
+mod fuzz;
+mod minimize;
 mod runner;
 mod stats;
 
@@ -81,6 +83,66 @@ fn parse_bench_args(args: &[String]) -> Result<bench::BenchConfig, String> {
     Ok(cfg)
 }
 
+fn parse_fuzz_args(args: &[String]) -> Result<fuzz::FuzzConfig, String> {
+    if args.is_empty() {
+        return Err("Missing <target> for fuzz".to_string());
+    }
+    let mut cfg = fuzz::FuzzConfig {
+        target: args[0].clone(),
+        target_args: Vec::new(),
+        corpus_dir: None,
+        iterations: 100,
+        timeout_ms: 500,
+        seed: 1337,
+        minimize_crashes: true,
+        out_dir: ".".to_string(),
+    };
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--iters" => {
+                i += 1;
+                cfg.iterations = args
+                    .get(i)
+                    .ok_or("Missing value for --iters")?
+                    .parse()
+                    .map_err(|_| "Invalid --iters")?;
+            }
+            "--timeout" => {
+                i += 1;
+                cfg.timeout_ms = args
+                    .get(i)
+                    .ok_or("Missing value for --timeout")?
+                    .parse()
+                    .map_err(|_| "Invalid --timeout")?;
+            }
+            "--seed" => {
+                i += 1;
+                cfg.seed = args
+                    .get(i)
+                    .ok_or("Missing value for --seed")?
+                    .parse()
+                    .map_err(|_| "Invalid --seed")?;
+            }
+            "--corpus" => {
+                i += 1;
+                cfg.corpus_dir = Some(args.get(i).ok_or("Missing value for --corpus")?.clone());
+            }
+            "--out" => {
+                i += 1;
+                cfg.out_dir = args.get(i).ok_or("Missing value for --out")?.clone();
+            }
+            "--no-min" => {
+                cfg.minimize_crashes = false;
+            }
+            other => return Err(format!("Unknown fuzz flag: {}", other)),
+        }
+        i += 1;
+    }
+    Ok(cfg)
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
 
@@ -112,9 +174,19 @@ fn main() {
                 process::exit(1);
             }
         },
-        "fuzz" => {
-            println!("[fuzz] Not implemented yet (args: {:?})", &args[2..]);
-        }
+        "fuzz" => match parse_fuzz_args(&args[2..]) {
+            Ok(cfg) => match fuzz::run_fuzz(&cfg) {
+                Ok(report) => fuzz::print_fuzz_report(&report),
+                Err(e) => {
+                    eprintln!("Fuzz error: {}", e);
+                    process::exit(1);
+                }
+            },
+            Err(e) => {
+                eprintln!("Argument error: {}", e);
+                process::exit(1);
+            }
+        },
         "san" => {
             println!("[san] Not implemented yet (args: {:?})", &args[2..]);
         }
